@@ -10,3 +10,9 @@ build/
 
 # python
 __pycache__/
+
+# macOS
+.DS_Store
+
+# IDEs
+.vscode/
