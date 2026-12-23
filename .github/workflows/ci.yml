@@ -1,0 +1,130 @@
+name: CI
+
+on:
+    push:
+    pull_request:
+    workflow_dispatch:
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    ROUNDS: 500
+
+jobs:
+    # Every test (ASan + UBSan), as C99 & as C++
+    unix:
+        name: test (${{ matrix.name }})
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - { name: linux-amd64-gcc,   os: ubuntu-latest,    cc: gcc,   cxx: g++     }
+                    - { name: linux-amd64-clang, os: ubuntu-latest,    cc: clang, cxx: clang++ }
+                    - { name: linux-arm64-gcc,   os: ubuntu-24.04-arm, cc: gcc,   cxx: g++, split_san: true }
+                    - { name: macos-arm64,       os: macos-latest,     cc: clang, cxx: clang++ }
+                    - { name: macos-amd64,       os: macos-15-intel,   cc: clang, cxx: clang++ }
+        steps:
+            - uses: actions/checkout@v6
+
+            - name: Prepare (Linux)
+              if: runner.os == 'Linux'
+              # ASan needs fewer random mmap bits than recent kernels use
+              run: sudo sysctl vm.mmap_rnd_bits=28
+
+            # gcc on aarch64 is much slower with ASan + UBSan together than with either one,
+            # so there we run each sanitizer on its own
+            - name: Set sanitizers
+              run: |
+                if [ "${{ matrix.split_san }}" = true ]; then
+                    echo 'SANS=-fsanitize=address -fno-omit-frame-pointer|-fsanitize=undefined' >> "$GITHUB_ENV"
+                else
+                    echo 'SANS=-fsanitize=address,undefined -fno-omit-frame-pointer' >> "$GITHUB_ENV"
+                fi
+
+            - name: Test
+              run: |
+                IFS='|'; i=0
+                for s in $SANS; do i=$((i+1))
+                    make test CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} SAN="$s" BUILD=build$i
+                done
+
+    # Same tests with MinGW (no sanitizers there)
+    windows-mingw:
+        name: test (windows-amd64-mingw)
+        runs-on: windows-latest
+        defaults:
+            run:
+                shell: msys2 {0}
+        steps:
+            - uses: actions/checkout@v6
+
+            - uses: msys2/setup-msys2@v2
+              with:
+                msystem: UCRT64
+                update: true
+                install: >-
+                    make
+                    mingw-w64-ucrt-x86_64-gcc
+
+            - name: Test
+              run: make test CC=gcc CXX=g++ SAN=
+
+    # MSVC: its own compiler & C library
+    windows-msvc:
+        name: test (windows-${{ matrix.arch }}-msvc)
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - { arch: amd64, os: windows-latest, vcarch: x64   }
+                    - { arch: arm64, os: windows-11-arm, vcarch: arm64 }
+        steps:
+            - uses: actions/checkout@v6
+
+            - name: Build & test
+              shell: cmd
+              run: |
+                for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+                call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.vcarch }} || exit /b 1
+                cl /nologo /W3 /O2 /c pocketcrypto.c /Fo:lib.obj || exit /b 1
+                cl /nologo /W3 /O2 tests\api.c /Fe:api.exe || exit /b 1
+                api.exe || exit /b 1
+                cl /nologo /W3 /O2 /DPK_PORTABLE tests\api.c /Fe:plain.exe || exit /b 1
+                plain.exe || exit /b 1
+
+    # A real 32-bit target (no __int128, 32-bit pointers & size_t)
+    linux-32bit:
+        name: test (linux-i386)
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v6
+
+            - name: Install multilib
+              run: |
+                sudo apt-get update
+                sudo apt-get install -y gcc-multilib g++-multilib
+
+            - name: Test
+              run: make test CC="gcc -m32" CXX="g++ -m32" SAN=
+
+    # Next to OpenSSL - & the code for SHA-NI & ARM, on an x86-64 that plays both
+    compare:
+        name: compare (OpenSSL)
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v6
+
+            - name: Install OpenSSL's headers
+              run: |
+                sudo sysctl vm.mmap_rnd_bits=28
+                sudo apt-get update
+                sudo apt-get install -y libssl-dev
+
+            - name: Compare
+              run: |
+                make shim CC=gcc
+                make compare CC=gcc OPENSSL=-lcrypto ROUNDS=$ROUNDS
