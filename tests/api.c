@@ -56,6 +56,7 @@ static void post_quantum(void) {
     size_t i, k, n;
 
     /* X-Wing's own examples; NIST's */
+    CHECK(sizeof xwing / sizeof *xwing == 3 && sizeof nist / sizeof *nist == 6 && sizeof composite / sizeof *composite == 4);
     for (i = 0; i < sizeof xwing / sizeof *xwing; i++) {
         memcpy(secret, hex(xwing[i].secret), 32);
         pk_xwing_public(pub, secret);
