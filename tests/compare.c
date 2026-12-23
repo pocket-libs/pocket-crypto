@@ -187,5 +187,6 @@ int main(int argc, char **argv) {
         same("hex, back", c, text, n, n);
     }
     printf("%ld checks, %ld different\n", checks, bad);
+    for (i = 0; i < 13; i++) EVP_MD_free((EVP_MD *)md[i]);
     return bad != 0;
 }
