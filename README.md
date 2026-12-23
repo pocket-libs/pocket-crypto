@@ -20,6 +20,7 @@
     * [Encryption](#encryption)
     * [Passwords & keys](#passwords--keys)
     * [Public keys](#public-keys)
+    * [Post-quantum](#post-quantum)
     * [Options](#options)
 * [What's in it?](#whats-in-it)
 * [How fast is it?](#how-fast-is-it)
@@ -103,6 +104,42 @@ if (pk_ed25519_verify(sig, msg, len, pub)) ...
 
 (A secret for one of them, and another one for the other.)
 
+#### Post-quantum
+
+A large enough quantum computer would break X25519 and Ed25519 (and RSA, and all other elliptic curves). There isn't one yet - but what's encrypted today can be recorded, and decrypted when there is. (Hashes, AES-256 and ChaCha20 aren't affected: there's nothing to replace there.)
+
+So, there are new algorithms: ML-KEM and ML-DSA. As they're much younger, they're used here *together* with the older ones: to break it, somebody would have to break both.
+
+```c
+uint8_t secret[32], pub[PK_XWING_PUBLIC];
+pk_random(secret, 32);
+pk_xwing_public(pub, secret);                       /* for everybody to see */
+
+size_t n = pk_seal_for(pub, text, len, box);        /* anyone can: len + PK_SEAL_FOR_EXTRA bytes... */
+ptrdiff_t m = pk_open_with(secret, box, n, back);   /* ...& only they can open it */
+```
+
+And signatures:
+
+```c
+uint8_t secret[64], pub[PK_HYBRID44_PUBLIC], sig[PK_HYBRID44_SIGNATURE];
+pk_random(secret, 64);
+
+pk_hybrid_public(PK_MLDSA44, pub, secret);          /* (or PK_MLDSA65: stronger & larger) */
+pk_hybrid_sign(PK_MLDSA44, sig, msg, len, "my-app", 6, secret);
+if (pk_hybrid_verify(PK_MLDSA44, sig, msg, len, "my-app", 6, pub)) ...
+```
+
+| | what it is | secret | public key | sent |
+|---|---|---:|---:|---:|
+| `pk_xwing_*` | [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/): ML-KEM-768 & X25519 | 32 | 1216 | 1120 |
+| `pk_hybrid_*`, `PK_MLDSA44` | ML-DSA-44 & Ed25519 ([RFC 10073](https://www.rfc-editor.org/rfc/rfc10073)) | 64 | 1344 | 2484 |
+| `pk_hybrid_*`, `PK_MLDSA65` | ML-DSA-65 & Ed25519 (RFC 10073) | 64 | 1984 | 3373 |
+| `pk_mlkem_*` | ML-KEM-768 (FIPS 203), on its own | 64 | 1184 | 1088 |
+| `pk_mldsa_*` | ML-DSA-44 & 65 (FIPS 204), on their own | 32 | 1312, 1952 | 2420, 3309 |
+
+`pk_seal_for` is X-Wing's box, followed by what `pk_seal` makes with that secret: a format of its own - for anything that has to be read by something else, use the pieces. And it doesn't say who a message is from: if that matters, sign it.
+
 #### Options
 
 At compile time: `PK_STATIC` (everything `static`), `PK_PORTABLE` (plain C: none of the CPU's own instructions), `PK_NO_ARGON2` (no Argon2id: then, nothing in here ever allocates memory), `PK_MALLOC`/`PK_FREE`.
@@ -115,11 +152,12 @@ At compile time: `PK_STATIC` (everything `static`), `PK_PORTABLE` (plain C: none
 | Keys | HMAC & HKDF (with any of the hashes), PBKDF2, Argon2id |
 | Encryption | AES-128/192/256-GCM, ChaCha20-Poly1305, XChaCha20-Poly1305 |
 | Public keys | X25519, Ed25519 |
+| Post-quantum | ML-KEM-768, ML-DSA-44, ML-DSA-65 - and, together with the above: X-Wing, ML-DSA & Ed25519 |
 | & also | random bytes (from the system), constant-time comparison, wiping, hex, base64 |
 
 - **The CPU's own instructions**, wherever they are - it's checked while running, nothing to configure: AES-NI, PCLMULQDQ, AVX2 & SHA-NI on x86-64; NEON, AES, PMULL & SHA-2 on ARM64 (with GCC & Clang).
 - **Without them**, still no tables for a cache to give away: AES is bitsliced, 4 blocks at a time; GCM's multiplication is made out of ordinary ones.
-- **Secrets** never decide where to jump, or what to read: X25519 & Ed25519 take the same steps for every key, their tables are read in full. (For what the compiler makes out of that, there's no guarantee: C doesn't have one.) And they're wiped, once they're no longer needed.
+- **Secrets** never decide where to jump, or what to read: X25519 & Ed25519 take the same steps for every key, their tables are read in full; and ML-KEM & ML-DSA have no divisions of anything secret. (Signing with ML-DSA tries again until it finds a signature that says nothing about the key: how many times isn't a secret - that's how it's designed.) (For what the compiler makes out of that, there's no guarantee: C doesn't have one.) And they're wiped, once they're no longer needed.
 
 ### How fast is it?
 
@@ -139,7 +177,19 @@ On an x86-64 Mac (Intel i5-8259U: AES-NI & AVX2, but no SHA-NI), next to OpenSSL
 | Ed25519: signing | **30 µs** | 45 µs | 30 µs |
 | Ed25519: verifying | **63 µs** | 116 µs | 64 µs |
 
-With everything in it, it takes 150K (88K with `-Os`).
+And post-quantum (all of it plain C, from the 32 or 64 bytes of the secret every time - OpenSSL has its keys ready):
+
+| | PocketCrypto | OpenSSL |
+|---|---:|---:|
+| ML-KEM-768: a public key | **66 µs** | 257 µs |
+| ML-KEM-768: encapsulating | 73 µs | 65 µs |
+| ML-KEM-768: decapsulating | 155 µs | 101 µs |
+| ML-DSA-44: signing | 445 µs | 347 µs |
+| ML-DSA-44: verifying | 135 µs | 111 µs |
+| ML-DSA-65: signing | 745 µs | 582 µs |
+| ML-DSA-65: verifying | 222 µs | 180 µs |
+
+With everything in it, it takes some 180K (110K with `-Os`).
 
 ### Testing
 
@@ -150,7 +200,7 @@ make test               # the official examples (NIST's, the RFCs'), every lengt
                         #   api-narrow:  ...and no 128-bit integers
                         #   cxx:         built as C++
 make shim               # the code for SHA-NI & ARM - with their instructions played by plain C, on any x86-64
-make compare            # random everything, next to OpenSSL (ROUNDS=...)
+make compare            # random everything, next to OpenSSL (ROUNDS=... - 3.5 or later, for ML-KEM & ML-DSA)
 make bench              # how fast; bench-openssl: next to OpenSSL
 make tables             # the constants in the header, computed again
 ```
@@ -160,8 +210,10 @@ Every push is tested on Linux (amd64 & arm64, GCC & Clang), macOS (arm64 & Intel
 ### Limitations
 
 - Not reviewed by anybody else (yet!)
-- No RSA, no NIST curves, no post-quantum anything; no certificates, no TLS
+- No RSA, no NIST curves; no certificates, no TLS, no SSH
 - No unauthenticated encryption - so, no AES-CBC or plain AES-CTR
+- X-Wing is still a draft (version 11, here): it may change, before it's an RFC
+- Post-quantum signatures are large, and making one takes some 80 KB of stack
 - Encryption works on a whole message in memory: no streaming (cut it in pieces: each with a nonce of its own)
 - Argon2id runs its lanes one after the other, without threads - and there's no secret or additional data
 - `pk_decrypt` checks the tag first, then decrypts: so, it reads everything twice

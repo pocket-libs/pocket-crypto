@@ -5,7 +5,7 @@
  *     hashes      SHA-256 (& 224), SHA-512 (& 384, 512/256), SHA-3, BLAKE2b - & MD5, SHA-1, CRC-32
  *     keys        HMAC, HKDF, PBKDF2, Argon2id
  *     encryption  AES-GCM, ChaCha20-Poly1305, XChaCha20-Poly1305 (authenticated, all of them)
- *     public key  X25519, Ed25519
+ *     public key  X25519, Ed25519 - & post-quantum: X-Wing, ML-KEM-768, ML-DSA (with Ed25519, or without)
  *     & also      random bytes, constant-time comparison, hex, base64
  *
  * Usage:
@@ -30,7 +30,8 @@
  *
  * What depends on a secret never decides where to jump, or which address to read:
  * AES (without the CPU's own instructions) is bitsliced, X25519 & Ed25519 take the
- * same steps for every key. Not reviewed by anyone else, though: if lives (or a
+ * same steps for every key. (ML-DSA tries again until a signature fits: how many times
+ * says nothing about the key.) Not reviewed by anyone else, though: if lives (or a
  * lot of money) depend on it, use something that has been.
  *
  * MIT License
@@ -61,7 +62,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PK_VERSION "0.1.0"
+#define PK_VERSION "0.2.0"
 
 #ifdef PK_STATIC
 #  define PK_API static
@@ -138,7 +139,7 @@ PK_API int pk_argon2id(const void *password, size_t plen, const void *salt, size
 
 /* a message, sealed: nobody without the key can read it, or change it without pk_open knowing.
  * out: len + PK_SEAL_EXTRA bytes (a random nonce, the message, a tag) - XChaCha20-Poly1305.
- * How many bytes that was - 0: no random bytes to be had */
+ * How many bytes that was - 0: no random bytes to be had. (in & out: they may be the same place, here & below) */
 #define PK_SEAL_EXTRA 40
 PK_API size_t pk_seal(const uint8_t key[32], const void *in, size_t len, uint8_t *out);
 /* (out: len - PK_SEAL_EXTRA bytes) how long the message is - or -1: it's not for that key, or not what it was */
@@ -170,6 +171,55 @@ PK_API int pk_x25519(uint8_t shared[32], const uint8_t secret[32], const uint8_t
 PK_API void pk_ed25519_public(uint8_t pub[32], const uint8_t secret[32]);
 PK_API void pk_ed25519_sign(uint8_t sig[64], const void *msg, size_t len, const uint8_t secret[32], const uint8_t pub[32]);
 PK_API int pk_ed25519_verify(const uint8_t sig[64], const void *msg, size_t len, const uint8_t pub[32]);
+
+/* ---- public keys, for when there are quantum computers ---- */
+
+/* X25519 & Ed25519 won't stand up to a large enough one - & what's sent today may be kept until then.
+ * So: something newer AND something older, together. It takes breaking both. */
+
+/* a message, sealed for somebody: anyone can, with their public key - only their secret (32 random bytes)
+ * opens it. Who it's from, it doesn't say. out: len + PK_SEAL_FOR_EXTRA bytes. How many that was -
+ * 0: that's no public key, or no random bytes to be had */
+#define PK_XWING_PUBLIC 1216
+#define PK_XWING_BOX    1120
+#define PK_SEAL_FOR_EXTRA (PK_XWING_BOX + PK_SEAL_EXTRA)
+PK_API size_t pk_seal_for(const uint8_t pub[PK_XWING_PUBLIC], const void *in, size_t len, uint8_t *out);
+/* (out: len - PK_SEAL_FOR_EXTRA bytes) how long the message is - or -1: it's not for them, or not what it was */
+PK_API ptrdiff_t pk_open_with(const uint8_t secret[32], const void *in, size_t len, uint8_t *out);
+
+/* X-Wing (ML-KEM-768 & X25519): the same secret for both, by hand. They send pub; we send them the box - 0: that's
+ * no public key, or no random bytes. Opening it never fails: if it's not what was sent, it's another secret */
+PK_API void pk_xwing_public(uint8_t pub[PK_XWING_PUBLIC], const uint8_t secret[32]);
+PK_API int pk_xwing_encapsulate(uint8_t box[PK_XWING_BOX], uint8_t shared[32], const uint8_t pub[PK_XWING_PUBLIC]);
+PK_API void pk_xwing_decapsulate(uint8_t shared[32], const uint8_t box[PK_XWING_BOX], const uint8_t secret[32]);
+
+/* ...& ML-KEM-768 on its own, for what's made out of it (secret: 64 random bytes - FIPS 203's d, then z) */
+#define PK_MLKEM_PUBLIC 1184
+#define PK_MLKEM_BOX    1088
+PK_API void pk_mlkem_public(uint8_t pub[PK_MLKEM_PUBLIC], const uint8_t secret[64]);
+PK_API int pk_mlkem_encapsulate(uint8_t box[PK_MLKEM_BOX], uint8_t shared[32], const uint8_t pub[PK_MLKEM_PUBLIC]);
+PK_API void pk_mlkem_decapsulate(uint8_t shared[32], const uint8_t box[PK_MLKEM_BOX], const uint8_t secret[64]);
+
+/* signatures: ML-DSA & Ed25519, together (RFC 10073's: id-MLDSA44-Ed25519-SHA512, id-MLDSA65-Ed25519-SHA512).
+ * secret: 64 random bytes. context: what it's for, up to 255 bytes (or NULL, 0) - the same to verify it.
+ * (Signing takes some 80 KB of stack) */
+typedef enum pk_mldsa { PK_MLDSA44, PK_MLDSA65 /* (stronger, & larger) */ } pk_mldsa;
+#define PK_MLDSA44_PUBLIC 1312
+#define PK_MLDSA44_SIGNATURE 2420
+#define PK_MLDSA65_PUBLIC 1952
+#define PK_MLDSA65_SIGNATURE 3309
+#define PK_HYBRID44_PUBLIC (PK_MLDSA44_PUBLIC + 32)
+#define PK_HYBRID44_SIGNATURE (PK_MLDSA44_SIGNATURE + 64)
+#define PK_HYBRID65_PUBLIC (PK_MLDSA65_PUBLIC + 32)
+#define PK_HYBRID65_SIGNATURE (PK_MLDSA65_SIGNATURE + 64)
+PK_API void pk_hybrid_public(pk_mldsa v, uint8_t *pub, const uint8_t secret[64]);
+PK_API int pk_hybrid_sign(pk_mldsa v, uint8_t *sig, const void *msg, size_t len, const void *context, size_t clen, const uint8_t secret[64]);
+PK_API int pk_hybrid_verify(pk_mldsa v, const uint8_t *sig, const void *msg, size_t len, const void *context, size_t clen, const uint8_t *pub);
+
+/* ...& ML-DSA on its own (secret: 32 random bytes) */
+PK_API void pk_mldsa_public(pk_mldsa v, uint8_t *pub, const uint8_t secret[32]);
+PK_API int pk_mldsa_sign(pk_mldsa v, uint8_t *sig, const void *msg, size_t len, const void *context, size_t clen, const uint8_t secret[32]);
+PK_API int pk_mldsa_verify(pk_mldsa v, const uint8_t *sig, const void *msg, size_t len, const void *context, size_t clen, const uint8_t *pub);
 
 /* ---- & also ---- */
 
@@ -561,6 +611,40 @@ static const uint64_t pk_ge_odd[8][3][5] = {
     {{0x700848a802adeull,0x1e04605c4e5f7ull,0x5c0d01b9767fbull,0x7d7889f42388bull,0x4275aae2546d8ull},{0x75b0249864348ull,0x52ee11070262bull,0x237ae54fb5acdull,0x3bfd1d03aaab5ull,0x18ab598029d5cull},{0x32cc5fd6089e9ull,0x426505c949b05ull,0x46a18880c7ad2ull,0x4a4221888ccdaull,0x3dc65522b53dfull}},
     {{0xc222a2007f6dull,0x356b79bdb77eeull,0x41ee81efe12ceull,0x120a9bd07097dull,0x234fd7eec346full},{0x7013b327fbf93ull,0x1336eeded6a0dull,0x2b565a2bbf3afull,0x253ce89591955ull,0x267882d17602ull},{0xa119732ea378ull,0x63bf1ba8e2a6cull,0x69f94cc90df9aull,0x431d1779bfc48ull,0x497ba6fdaa097ull}},
     {{0x6cc0313cfeaa0ull,0x1a313848da499ull,0x7cb534219230aull,0x39596dedefd60ull,0x61e22917f12deull},{0x3cd86468ccf0bull,0x48553221ac081ull,0x6c9464b4e0a6eull,0x75fba84180403ull,0x43b5cd4218d05ull},{0x2762f9bd0b516ull,0x1c6e7fbddcbb3ull,0x75909c3ace2bdull,0x42101972d3ec9ull,0x511d61210ae4dull}},
+};
+static const int16_t pk_kem_zetas[128] = {
+    -1044,-758,-359,-1517,1493,1422,287,202,-171,622,1577,182,962,-1202,-1474,1468,
+    573,-1325,264,383,-829,1458,-1602,-130,-681,1017,732,608,-1542,411,-205,-1571,
+    1223,652,-552,1015,-1293,1491,-282,-1544,516,-8,-320,-666,-1618,-1162,126,1469,
+    -853,-90,-271,830,107,-1421,-247,-951,-398,961,-1508,-725,448,-1065,677,-1275,
+    -1103,430,555,843,-1251,871,1550,105,422,587,177,-235,-291,-460,1574,1653,
+    -246,778,1159,-147,-777,1483,-602,1119,-1590,644,-872,349,418,329,-156,-75,
+    817,1097,603,610,1322,-1285,-1465,384,-1215,-136,1218,-1335,-874,220,-1187,-1659,
+    -1185,-1530,-1278,794,-1510,-854,-870,478,-108,-308,996,991,958,-1460,1522,1628,
+};
+static const int32_t pk_dsa_zetas[256] = {
+    -4186625,25847,-2608894,-518909,237124,-777960,-876248,466468,1826347,2353451,-359251,-2091905,
+    3119733,-2884855,3111497,2680103,2725464,1024112,-1079900,3585928,-549488,-1119584,2619752,-2108549,
+    -2118186,-3859737,-1399561,-3277672,1757237,-19422,4010497,280005,2706023,95776,3077325,3530437,
+    -1661693,-3592148,-2537516,3915439,-3861115,-3043716,3574422,-2867647,3539968,-300467,2348700,-539299,
+    -1699267,-1643818,3505694,-3821735,3507263,-2140649,-1600420,3699596,811944,531354,954230,3881043,
+    3900724,-2556880,2071892,-2797779,-3930395,-1528703,-3677745,-3041255,-1452451,3475950,2176455,-1585221,
+    -1257611,1939314,-4083598,-1000202,-3190144,-3157330,-3632928,126922,3412210,-983419,2147896,2715295,
+    -2967645,-3693493,-411027,-2477047,-671102,-1228525,-22981,-1308169,-381987,1349076,1852771,-1430430,
+    -3343383,264944,508951,3097992,44288,-1100098,904516,3958618,-3724342,-8578,1653064,-3249728,
+    2389356,-210977,759969,-1316856,189548,-3553272,3159746,-1851402,-2409325,-177440,1315589,1341330,
+    1285669,-1584928,-812732,-1439742,-3019102,-3881060,-3628969,3839961,2091667,3407706,2316500,3817976,
+    -3342478,2244091,-2446433,-3562462,266997,2434439,-1235728,3513181,-3520352,-3759364,-1197226,-3193378,
+    900702,1859098,909542,819034,495491,-1613174,-43260,-522500,-655327,-3122442,2031748,3207046,
+    -3556995,-525098,-768622,-3595838,342297,286988,-2437823,4108315,3437287,-3342277,1735879,203044,
+    2842341,2691481,-2590150,1265009,4055324,1247620,2486353,1595974,-3767016,1250494,2635921,-3548272,
+    -2994039,1869119,1903435,-1050970,-1333058,1237275,-3318210,-1430225,-451100,1312455,3306115,-1962642,
+    -1279661,1917081,-2546312,-1374803,1500165,777191,2235880,3406031,-542412,-2831860,-1671176,-1846953,
+    -2584293,-3724270,594136,-3776993,-2013608,2432395,2454455,-164721,1957272,3369112,185531,-1207385,
+    -3183426,162844,1616392,3014001,810149,1652634,-3694233,-1799107,-3038916,3523897,3866901,269760,
+    2213111,-975884,1717735,472078,-426683,1723600,-1803090,1910376,-1667432,-1104333,-260646,-3833893,
+    -2939036,-2235985,-420899,-2286327,183443,-976891,1612842,-3545687,-554416,3919660,-48306,-1362209,
+    3937738,1400424,-846154,1976782,
 };
 /* <<< generated */
 
@@ -2087,9 +2171,11 @@ PK_DEF int pk_decrypt(pk_cipher c, const void *key, size_t klen, const void *non
     return pk_crypt(c, (const uint8_t *)key, klen, (const uint8_t *)nonce, nlen, (const uint8_t *)ad, alen, (const uint8_t *)in, len, out, t, 1);
 }
 PK_DEF size_t pk_seal(const uint8_t key[32], const void *in, size_t len, uint8_t *out) {
-    if (!pk_random(out, 24)) return 0;
-    if (len) memmove(out + 24, in, len);
-    if (!pk_encrypt(PK_XCHACHA20_POLY1305, key, 32, out, 24, NULL, 0, out + 24, len, out + 24, out + 24 + len)) return 0;
+    if (len) memmove(out + 24, in, len);        /* (first of all: it may be the same place) */
+    if (!pk_random(out, 24) || !pk_encrypt(PK_XCHACHA20_POLY1305, key, 32, out, 24, NULL, 0, out + 24, len, out + 24, out + 24 + len)) {
+        pk_wipe(out, len + 24);
+        return 0;
+    }
     return len + PK_SEAL_EXTRA;
 }
 PK_DEF ptrdiff_t pk_open(const uint8_t key[32], const void *in, size_t len, uint8_t *out) {
@@ -2463,6 +2549,676 @@ PK_DEF int pk_ed25519_verify(const uint8_t sig[64], const void *msg, size_t len,
     pk_ge_both_times(&r, k, &a, sig + 32);
     pk_ge_store(R, &r);
     return pk_equal(R, sig, 32);
+}
+
+/* ---- SHAKE: SHA-3's, for as many bytes as needed ---- */
+
+typedef struct pk_shake { uint64_t s[25]; size_t rate, at; } pk_shake;
+enum { PK_SHAKE128 = 168, PK_SHAKE256 = 136 };          /* (their rates) */
+
+static void pk_shake_init(pk_shake *k, size_t rate) { memset(k, 0, sizeof *k); k->rate = rate; }
+static void pk_shake_add(pk_shake *k, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    while (len) {
+        if (k->at == k->rate) { pk_keccak(k->s); k->at = 0; }
+        if (!(k->at & 7) && len >= 8) { k->s[k->at / 8] ^= pk_le64(p); k->at += 8; p += 8; len -= 8; }
+        else { k->s[k->at / 8] ^= (uint64_t)*p++ << (k->at % 8 * 8); k->at++; len--; }
+    }
+}
+static void pk_shake_end(pk_shake *k) {
+    if (k->at == k->rate) { pk_keccak(k->s); k->at = 0; }
+    k->s[k->at / 8] ^= (uint64_t)0x1f << (k->at % 8 * 8);
+    k->s[k->rate / 8 - 1] ^= (uint64_t)1 << 63;
+    k->at = k->rate;
+}
+static void pk_shake_get(pk_shake *k, uint8_t *out, size_t len) {
+    while (len) {
+        if (k->at == k->rate) { pk_keccak(k->s); k->at = 0; }
+        if (!(k->at & 7) && len >= 8) { pk_put_le64(out, k->s[k->at / 8]); k->at += 8; out += 8; len -= 8; }
+        else { *out++ = (uint8_t)(k->s[k->at / 8] >> (k->at % 8 * 8)); k->at++; len--; }
+    }
+}
+/* SHAKE256 of a, then b */
+static void pk_shake256(uint8_t *out, size_t outlen, const void *a, size_t alen, const void *b, size_t blen) {
+    pk_shake k;
+    pk_shake_init(&k, PK_SHAKE256);
+    pk_shake_add(&k, a, alen);
+    pk_shake_add(&k, b, blen);
+    pk_shake_end(&k);
+    pk_shake_get(&k, out, outlen);
+    pk_wipe(&k, sizeof k);
+}
+
+/* ---- ML-KEM & ML-DSA: what they share ---- */
+
+/* 256 numbers, of that many bits each (from here on, >> of something negative keeps its sign: so it does, everywhere) */
+static void pk_pack(uint8_t *out, const int32_t *x, int bits) {
+    uint64_t all = 0;
+    int i, n = 0;
+    for (i = 0; i < 256; i++) {
+        all |= (uint64_t)(uint32_t)x[i] << n;
+        for (n += bits; n >= 8; n -= 8) { *out++ = (uint8_t)all; all >>= 8; }
+    }
+}
+static void pk_unpack(int32_t *x, const uint8_t *in, int bits) {
+    uint64_t all = 0;
+    int i, n = 0;
+    for (i = 0; i < 256; i++) {
+        for (; n < bits; n += 8) all |= (uint64_t)*in++ << n;
+        x[i] = (int32_t)(all & (((uint32_t)1 << bits) - 1));
+        all >>= bits;
+        n -= bits;
+    }
+}
+/* the same number - only, the compiler can't tell: it won't make a jump out of it */
+static uint32_t pk_veiled(uint32_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : "+r"(x));
+    return x;
+#else
+    volatile uint32_t v = x;
+    return v;
+#endif
+}
+
+/* ---- ML-KEM-768 (FIPS 203) ---- */
+
+enum { PK_KEM_Q = 3329, PK_KEM_PUBLIC = 1184, PK_KEM_KEY = 2400, PK_KEM_BOX = 1088 };
+
+static int16_t pk_kem_mont(int32_t a) {                 /* a / 2^16 modulo q, for |a| < 2^15 q: between -q & q */
+    int16_t t = (int16_t)((int16_t)a * -3327);
+    return (int16_t)((a - (int32_t)t * PK_KEM_Q) >> 16);
+}
+static int16_t pk_kem_reduce(int16_t a) {               /* between -q/2 & q/2 */
+    return (int16_t)(a - (int16_t)((((int32_t)20159 * a + (1 << 25)) >> 26) * PK_KEM_Q));
+}
+static void pk_kem_ntt(int16_t *r) {
+    int len, start, j, k = 1;
+    for (len = 128; len >= 2; len >>= 1)
+        for (start = 0; start < 256; start += 2 * len) {
+            int16_t zeta = pk_kem_zetas[k++], *a = r + start, *b = a + len;
+            for (j = 0; j < len; j++) { int16_t t = pk_kem_mont((int32_t)zeta * b[j]); b[j] = (int16_t)(a[j] - t); a[j] = (int16_t)(a[j] + t); }
+        }
+    for (j = 0; j < 256; j++) r[j] = pk_kem_reduce(r[j]);
+}
+static void pk_kem_back(int16_t *r) {                   /* (& times 2^16) */
+    int len, start, j, k = 127;
+    for (len = 2; len <= 128; len <<= 1)
+        for (start = 0; start < 256; start += 2 * len) {
+            int16_t zeta = pk_kem_zetas[k--], *a = r + start, *b = a + len;
+            for (j = 0; j < len; j++) { int16_t t = a[j]; a[j] = pk_kem_reduce((int16_t)(t + b[j])); b[j] = pk_kem_mont((int32_t)zeta * (b[j] - t)); }
+        }
+    for (j = 0; j < 256; j++) r[j] = pk_kem_mont((int32_t)1441 * r[j]);
+}
+/* a1 b1 + a2 b2 + a3 b3 (& divided by 2^16) */
+static void pk_kem_dot(int16_t *r, int16_t a[3][256], int16_t b[3][256]) {
+    int i, j;
+    for (i = 0; i < 256; i += 2) {
+        int32_t zeta = pk_kem_zetas[64 + i / 4], even = 0, odd = 0;
+        if (i & 2) zeta = -zeta;
+        for (j = 0; j < 3; j++) {
+            even += (int32_t)a[j][i] * b[j][i] + (int32_t)a[j][i + 1] * pk_kem_mont(zeta * b[j][i + 1]);
+            odd += (int32_t)a[j][i] * b[j][i + 1] + (int32_t)a[j][i + 1] * b[j][i];
+        }
+        r[i] = pk_kem_mont(even);
+        r[i + 1] = pk_kem_mont(odd);
+    }
+}
+static int32_t pk_kem_whole(int16_t a) { a = pk_kem_reduce(a); return a + ((a >> 15) & PK_KEM_Q); }     /* 0 to q - 1 */
+
+/* one of the matrix' entries (there's nothing secret in it) */
+static void pk_kem_uniform(int16_t *r, const uint8_t rho[32], int x, int y) {
+    pk_shake k;
+    uint8_t b[PK_SHAKE128], at[2];
+    int n = 0, i;
+    at[0] = (uint8_t)x; at[1] = (uint8_t)y;
+    pk_shake_init(&k, PK_SHAKE128);
+    pk_shake_add(&k, rho, 32);
+    pk_shake_add(&k, at, 2);
+    pk_shake_end(&k);
+    while (n < 256) {
+        pk_shake_get(&k, b, sizeof b);
+        for (i = 0; i < (int)sizeof b && n < 256; i += 3) {
+            int one = b[i] | (b[i + 1] & 15) << 8, two = b[i + 1] >> 4 | b[i + 2] << 4;
+            if (one < PK_KEM_Q) r[n++] = (int16_t)one;
+            if (two < PK_KEM_Q && n < 256) r[n++] = (int16_t)two;
+        }
+    }
+}
+/* small ones: -2 to 2 */
+static void pk_kem_noise(int16_t *r, const uint8_t seed[32], int turn) {
+    uint8_t b[128], n = (uint8_t)turn;
+    int i;
+    pk_shake256(b, 128, seed, 32, &n, 1);
+    for (i = 0; i < 256; i++) {
+        int x = b[i / 2] >> (i % 2 * 4);
+        r[i] = (int16_t)((x & 1) + (x >> 1 & 1) - (x >> 2 & 1) - (x >> 3 & 1));
+    }
+    pk_wipe(b, sizeof b);
+}
+static void pk_kem_store(uint8_t *out, const int16_t *a) {
+    int32_t x[256];
+    int i;
+    for (i = 0; i < 256; i++) x[i] = pk_kem_whole(a[i]);
+    pk_pack(out, x, 12);
+    pk_wipe(x, sizeof x);
+}
+static int pk_kem_load(int16_t *a, const uint8_t *in) {     /* 0: something in there is too large */
+    int32_t x[256];
+    int i, fine = 1;
+    pk_unpack(x, in, 12);
+    for (i = 0; i < 256; i++) { a[i] = (int16_t)x[i]; fine &= (x[i] - PK_KEM_Q) >> 31 & 1; }
+    pk_wipe(x, sizeof x);
+    return fine;
+}
+/* round(2^bits / q a), for 1, 4 or 10 bits: with no divisions (how long they take may depend on what's divided) */
+static int32_t pk_kem_squeeze(int32_t a, int bits) {
+    return (int32_t)((((uint64_t)(uint32_t)a << bits) + 1665) * 1290167 >> 32) & ((1 << bits) - 1);
+}
+
+/* what's sent: pub; what's kept: key (the secret itself, pub, its hash & what to answer with, when something's wrong) */
+static void pk_kem_keys(uint8_t pub[PK_KEM_PUBLIC], uint8_t key[PK_KEM_KEY], const uint8_t seed[64]) {
+    uint8_t d[33], g[64];
+    int16_t s[3][256], row[3][256], t[256], e[256];
+    int i, j;
+    memcpy(d, seed, 32);
+    d[32] = 3;
+    pk_hash(PK_SHA3_512, d, 33, g);
+    for (i = 0; i < 3; i++) { pk_kem_noise(s[i], g + 32, i); pk_kem_ntt(s[i]); pk_kem_store(key + 384 * i, s[i]); }
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) pk_kem_uniform(row[j], g, j, i);
+        pk_kem_dot(t, row, s);
+        pk_kem_noise(e, g + 32, 3 + i);
+        pk_kem_ntt(e);
+        for (j = 0; j < 256; j++) t[j] = (int16_t)(pk_kem_mont((int32_t)1353 * t[j]) + e[j]);
+        pk_kem_store(pub + 384 * i, t);
+    }
+    memcpy(pub + 1152, g, 32);
+    memcpy(key + 1152, pub, PK_KEM_PUBLIC);
+    pk_hash(PK_SHA3_256, pub, PK_KEM_PUBLIC, key + 1152 + PK_KEM_PUBLIC);
+    memcpy(key + PK_KEM_KEY - 32, seed + 32, 32);
+    pk_wipe(d, sizeof d); pk_wipe(g, sizeof g); pk_wipe(s, sizeof s); pk_wipe(e, sizeof e); pk_wipe(t, sizeof t);
+}
+static int pk_kem_encrypt(uint8_t box[PK_KEM_BOX], const uint8_t pub[PK_KEM_PUBLIC], const uint8_t m[32], const uint8_t coins[32]) {
+    int16_t r[3][256], row[3][256], u[256], e[256];
+    int32_t x[256];
+    int i, j, fine = 1;
+    for (i = 0; i < 3; i++) { pk_kem_noise(r[i], coins, i); pk_kem_ntt(r[i]); }
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) pk_kem_uniform(row[j], pub + 1152, i, j);
+        pk_kem_dot(u, row, r);
+        pk_kem_back(u);
+        pk_kem_noise(e, coins, 3 + i);
+        for (j = 0; j < 256; j++) x[j] = pk_kem_squeeze(pk_kem_whole((int16_t)(u[j] + e[j])), 10);
+        pk_pack(box + 320 * i, x, 10);
+    }
+    for (i = 0; i < 3; i++) fine &= pk_kem_load(row[i], pub + 384 * i);
+    pk_kem_dot(u, row, r);
+    pk_kem_back(u);
+    pk_kem_noise(e, coins, 6);
+    for (j = 0; j < 256; j++) {
+        int32_t bit = (int32_t)pk_veiled(m[j / 8] >> (j % 8) & 1u);
+        x[j] = pk_kem_squeeze(pk_kem_whole((int16_t)(u[j] + e[j] + (-bit & 1665))), 4);
+    }
+    pk_pack(box + 960, x, 4);
+    pk_wipe(r, sizeof r); pk_wipe(u, sizeof u); pk_wipe(e, sizeof e); pk_wipe(x, sizeof x);
+    return fine;
+}
+static int pk_kem_encapsulate(uint8_t box[PK_KEM_BOX], uint8_t shared[32], const uint8_t pub[PK_KEM_PUBLIC], const uint8_t m[32]) {
+    uint8_t both[64], g[64];
+    int fine;
+    memcpy(both, m, 32);
+    pk_hash(PK_SHA3_256, pub, PK_KEM_PUBLIC, both + 32);
+    pk_hash(PK_SHA3_512, both, 64, g);
+    fine = pk_kem_encrypt(box, pub, m, g + 32);
+    memcpy(shared, g, 32);
+    if (!fine) { memset(box, 0, PK_KEM_BOX); memset(shared, 0, 32); }
+    pk_wipe(both, sizeof both); pk_wipe(g, sizeof g);
+    return fine;
+}
+static void pk_kem_decapsulate(uint8_t shared[32], const uint8_t box[PK_KEM_BOX], const uint8_t key[PK_KEM_KEY]) {
+    int16_t s[3][256], u[3][256], w[256];
+    int32_t x[256];
+    uint8_t m[64] = {0}, g[64], other[32], again[PK_KEM_BOX], mask;
+    int i, j;
+    for (i = 0; i < 3; i++) {
+        pk_unpack(x, box + 320 * i, 10);
+        for (j = 0; j < 256; j++) u[i][j] = (int16_t)((x[j] * PK_KEM_Q + 512) >> 10);
+        pk_kem_ntt(u[i]);
+        pk_kem_load(s[i], key + 384 * i);
+    }
+    pk_kem_dot(w, s, u);
+    pk_kem_back(w);
+    pk_unpack(x, box + 960, 4);
+    for (j = 0; j < 256; j++) {
+        int32_t v = (x[j] * PK_KEM_Q + 8) >> 4;
+        m[j / 8] = (uint8_t)(m[j / 8] | pk_kem_squeeze(pk_kem_whole((int16_t)(v - w[j])), 1) << (j % 8));
+    }
+    memcpy(m + 32, key + 1152 + PK_KEM_PUBLIC, 32);
+    pk_hash(PK_SHA3_512, m, 64, g);
+    /* encrypted again, is it the same? If not, nobody gets to know: it's just another secret */
+    pk_shake256(other, 32, key + PK_KEM_KEY - 32, 32, box, PK_KEM_BOX);
+    pk_kem_encrypt(again, key + 1152, m, g + 32);
+    mask = (uint8_t)(0u - pk_veiled((uint32_t)pk_equal(box, again, PK_KEM_BOX)));
+    for (i = 0; i < 32; i++) shared[i] = (uint8_t)(other[i] ^ (mask & (other[i] ^ g[i])));
+    pk_wipe(s, sizeof s); pk_wipe(w, sizeof w); pk_wipe(x, sizeof x); pk_wipe(m, sizeof m); pk_wipe(g, sizeof g);
+    pk_wipe(other, sizeof other); pk_wipe(again, sizeof again);
+}
+PK_DEF void pk_mlkem_public(uint8_t pub[PK_MLKEM_PUBLIC], const uint8_t secret[64]) {
+    uint8_t key[PK_KEM_KEY];
+    pk_kem_keys(pub, key, secret);
+    pk_wipe(key, sizeof key);
+}
+PK_DEF int pk_mlkem_encapsulate(uint8_t box[PK_MLKEM_BOX], uint8_t shared[32], const uint8_t pub[PK_MLKEM_PUBLIC]) {
+    uint8_t m[32];
+    int fine = pk_random(m, 32) && pk_kem_encapsulate(box, shared, pub, m);
+    pk_wipe(m, sizeof m);
+    return fine;
+}
+PK_DEF void pk_mlkem_decapsulate(uint8_t shared[32], const uint8_t box[PK_MLKEM_BOX], const uint8_t secret[64]) {
+    uint8_t pub[PK_KEM_PUBLIC], key[PK_KEM_KEY];
+    pk_kem_keys(pub, key, secret);
+    pk_kem_decapsulate(shared, box, key);
+    pk_wipe(key, sizeof key);
+}
+
+/* ---- X-Wing: ML-KEM-768 & X25519 ---- */
+
+static void pk_xwing_mix(uint8_t shared[32], const uint8_t kem[32], const uint8_t x[32], const uint8_t box[32], const uint8_t pub[32]) {
+    pk_hasher h;
+    pk_hash_init(&h, PK_SHA3_256);
+    pk_hash_update(&h, kem, 32);
+    pk_hash_update(&h, x, 32);
+    pk_hash_update(&h, box, 32);
+    pk_hash_update(&h, pub, 32);
+    pk_hash_update(&h, "\\.//^\\", 6);
+    pk_hash_final(&h, shared);
+}
+static int pk_xwing_encapsulate_with(uint8_t box[PK_XWING_BOX], uint8_t shared[32], const uint8_t pub[PK_XWING_PUBLIC], const uint8_t seed[64]) {
+    uint8_t kem[32], x[32];
+    int fine = pk_kem_encapsulate(box, kem, pub, seed);
+    pk_x25519_public(box + PK_KEM_BOX, seed + 32);
+    pk_x25519(x, seed + 32, pub + PK_KEM_PUBLIC);
+    pk_xwing_mix(shared, kem, x, box + PK_KEM_BOX, pub + PK_KEM_PUBLIC);
+    if (!fine) { memset(box, 0, PK_XWING_BOX); memset(shared, 0, 32); }
+    pk_wipe(kem, sizeof kem); pk_wipe(x, sizeof x);
+    return fine;
+}
+PK_DEF void pk_xwing_public(uint8_t pub[PK_XWING_PUBLIC], const uint8_t secret[32]) {
+    uint8_t all[96];
+    pk_shake256(all, 96, secret, 32, NULL, 0);
+    pk_mlkem_public(pub, all);
+    pk_x25519_public(pub + PK_KEM_PUBLIC, all + 64);
+    pk_wipe(all, sizeof all);
+}
+PK_DEF int pk_xwing_encapsulate(uint8_t box[PK_XWING_BOX], uint8_t shared[32], const uint8_t pub[PK_XWING_PUBLIC]) {
+    uint8_t seed[64];
+    int fine = pk_random(seed, 64) && pk_xwing_encapsulate_with(box, shared, pub, seed);
+    pk_wipe(seed, sizeof seed);
+    return fine;
+}
+PK_DEF void pk_xwing_decapsulate(uint8_t shared[32], const uint8_t box[PK_XWING_BOX], const uint8_t secret[32]) {
+    uint8_t all[96], kem[32], x[32], pub[32];
+    pk_shake256(all, 96, secret, 32, NULL, 0);
+    pk_mlkem_decapsulate(kem, box, all);
+    pk_x25519(x, all + 64, box + PK_KEM_BOX);
+    pk_x25519_public(pub, all + 64);
+    pk_xwing_mix(shared, kem, x, box + PK_KEM_BOX, pub);
+    pk_wipe(all, sizeof all); pk_wipe(kem, sizeof kem); pk_wipe(x, sizeof x);
+}
+PK_DEF size_t pk_seal_for(const uint8_t pub[PK_XWING_PUBLIC], const void *in, size_t len, uint8_t *out) {
+    uint8_t box[PK_XWING_BOX], key[32];
+    size_t n = 0;
+    if (pk_xwing_encapsulate(box, key, pub)) {
+        if (len) memmove(out + PK_XWING_BOX, in, len);
+        n = pk_seal(key, out + PK_XWING_BOX, len, out + PK_XWING_BOX);
+        if (n) memcpy(out, box, PK_XWING_BOX);
+    }
+    pk_wipe(key, sizeof key);
+    return n ? n + PK_XWING_BOX : 0;
+}
+PK_DEF ptrdiff_t pk_open_with(const uint8_t secret[32], const void *in, size_t len, uint8_t *out) {
+    uint8_t key[32];
+    ptrdiff_t n;
+    if (len < PK_SEAL_FOR_EXTRA) return -1;
+    pk_xwing_decapsulate(key, (const uint8_t *)in, secret);
+    n = pk_open(key, (const uint8_t *)in + PK_XWING_BOX, len - PK_XWING_BOX, out);
+    pk_wipe(key, sizeof key);
+    return n;
+}
+
+/* ---- ML-DSA (FIPS 204) ---- */
+
+enum { PK_DSA_Q = 8380417 };
+static const struct pk_dsa_set { int32_t k, l, eta, tau, hash, bits, omega, beta, gamma1, gamma2; } pk_dsa_sets[] = {   /* (in the enum's order) */
+    {4, 4, 2, 39, 32, 18, 80, 78, 1 << 17, (PK_DSA_Q - 1) / 88},
+    {6, 5, 4, 49, 48, 20, 55, 196, 1 << 19, (PK_DSA_Q - 1) / 32} };
+typedef struct pk_dsa_set pk_dsa_set;
+/* all of a secret key (what may be multiplied: already transformed) */
+typedef struct pk_dsa_key { int32_t a[6][5][256], s1[5][256], s2[6][256], t0[6][256]; uint8_t seed[32], pub[64]; } pk_dsa_key;
+
+static int32_t pk_dsa_mont(int64_t a) {                 /* a / 2^32 modulo q, for |a| < 2^31 q: between -q & q */
+    int32_t t = (int32_t)((uint32_t)a * 58728449u);
+    return (int32_t)((a - (int64_t)t * PK_DSA_Q) >> 32);
+}
+static int32_t pk_dsa_reduce(int32_t a) { return a - ((a + (1 << 22)) >> 23) * PK_DSA_Q; }          /* (|a| < 0.75 q) */
+static int32_t pk_dsa_whole(int32_t a) { a = pk_dsa_reduce(a); return a + ((a >> 31) & PK_DSA_Q); }     /* 0 to q - 1 */
+static void pk_dsa_ntt(int32_t *r) {
+    int len, start, j, k = 1;
+    for (len = 128; len; len >>= 1)
+        for (start = 0; start < 256; start += 2 * len) {
+            int32_t zeta = pk_dsa_zetas[k++], *a = r + start, *b = a + len;
+            for (j = 0; j < len; j++) { int32_t t = pk_dsa_mont((int64_t)zeta * b[j]); b[j] = a[j] - t; a[j] += t; }
+        }
+}
+static void pk_dsa_back(int32_t *r) {                   /* (& times 2^32) */
+    int len, start, j, k = 255;
+    for (len = 1; len < 256; len <<= 1)
+        for (start = 0; start < 256; start += 2 * len) {
+            int32_t zeta = -pk_dsa_zetas[k--], *a = r + start, *b = a + len;
+            for (j = 0; j < len; j++) { int32_t t = a[j]; a[j] = t + b[j]; b[j] = pk_dsa_mont((int64_t)zeta * (t - b[j])); }
+        }
+    for (j = 0; j < 256; j++) r[j] = pk_dsa_mont((int64_t)41978 * r[j]);
+}
+static void pk_dsa_times(int32_t *r, const int32_t *a, const int32_t *b) {
+    int j;
+    for (j = 0; j < 256; j++) r[j] = pk_dsa_mont((int64_t)a[j] * b[j]);
+    pk_dsa_back(r);
+}
+
+/* one of the matrix' entries (there's nothing secret in it) */
+static void pk_dsa_uniform(int32_t *r, const uint8_t rho[32], int row, int column) {
+    pk_shake k;
+    uint8_t b[PK_SHAKE128], at[2];
+    int n = 0, i;
+    at[0] = (uint8_t)column; at[1] = (uint8_t)row;
+    pk_shake_init(&k, PK_SHAKE128);
+    pk_shake_add(&k, rho, 32);
+    pk_shake_add(&k, at, 2);
+    pk_shake_end(&k);
+    while (n < 256) {
+        pk_shake_get(&k, b, sizeof b);
+        for (i = 0; i < (int)sizeof b && n < 256; i += 3) {
+            int32_t x = b[i] | b[i + 1] << 8 | (b[i + 2] & 127) << 16;
+            if (x < PK_DSA_Q) r[n++] = x;
+        }
+    }
+}
+/* small ones: -eta to eta (how many had to be left out isn't a secret; which ones were kept, is) */
+static void pk_dsa_small(int32_t *r, const uint8_t seed[64], int turn, int eta) {
+    pk_shake k;
+    uint8_t b[PK_SHAKE256], at[2];
+    int n = 0, i;
+    at[0] = (uint8_t)turn; at[1] = 0;
+    pk_shake_init(&k, PK_SHAKE256);
+    pk_shake_add(&k, seed, 64);
+    pk_shake_add(&k, at, 2);
+    pk_shake_end(&k);
+    while (n < 256) {
+        pk_shake_get(&k, b, sizeof b);
+        for (i = 0; i < 2 * (int)sizeof b && n < 256; i++) {
+            int32_t x = b[i / 2] >> (i % 2 * 4) & 15;
+            if (eta == 2) { if (x < 15) r[n++] = 2 - (x - (205 * x >> 10) * 5); }
+            else if (x < 9) r[n++] = 4 - x;
+        }
+    }
+    pk_wipe(&k, sizeof k); pk_wipe(b, sizeof b);
+}
+/* tau of them: 1 or -1; all others: 0 */
+static void pk_dsa_ball(const pk_dsa_set *p, int32_t *c, const uint8_t *hash) {
+    pk_shake k;
+    uint8_t b[8], j;
+    uint64_t signs;
+    int i;
+    pk_shake_init(&k, PK_SHAKE256);
+    pk_shake_add(&k, hash, (size_t)p->hash);
+    pk_shake_end(&k);
+    pk_shake_get(&k, b, 8);
+    signs = pk_le64(b);
+    memset(c, 0, 256 * sizeof *c);
+    for (i = 256 - p->tau; i < 256; i++) {
+        do pk_shake_get(&k, &j, 1); while (j > i);
+        c[i] = c[j];
+        c[j] = 1 - 2 * (int32_t)(signs & 1);
+        signs >>= 1;
+    }
+}
+/* a (0 to q - 1) = high 2 gamma2 + low */
+static int32_t pk_dsa_split(const pk_dsa_set *p, int32_t a, int32_t *low) {
+    int32_t high = (a + 127) >> 7;
+    if (p->gamma2 == (PK_DSA_Q - 1) / 32) high = ((high * 1025 + (1 << 21)) >> 22) & 15;
+    else { high = (high * 11275 + (1 << 23)) >> 24; high ^= ((43 - high) >> 31) & high; }
+    *low = a - high * 2 * p->gamma2;
+    *low -= (((PK_DSA_Q - 1) / 2 - *low) >> 31) & PK_DSA_Q;
+    return high;
+}
+static int pk_dsa_within(const int32_t *a, int32_t limit) {     /* is every one of them (already reduced) less than that? */
+    int32_t over = 0;
+    int j;
+    for (j = 0; j < 256; j++) { int32_t sign = a[j] >> 31, size = (a[j] ^ sign) - sign; over |= (limit - 1 - size) >> 31; }
+    return !over;
+}
+static size_t pk_dsa_public_size(const pk_dsa_set *p) { return 32 + 320 * (size_t)p->k; }
+static size_t pk_dsa_signature_size(const pk_dsa_set *p) { return (size_t)(p->hash + p->l * 32 * p->bits + p->omega + p->k); }
+
+static void pk_dsa_keys(const pk_dsa_set *p, pk_dsa_key *key, uint8_t *pub, const uint8_t secret[32]) {
+    uint8_t all[128], size[2];
+    int32_t t[256], high[256];
+    int i, j, n;
+    size[0] = (uint8_t)p->k; size[1] = (uint8_t)p->l;
+    pk_shake256(all, 128, secret, 32, size, 2);
+    memcpy(key->seed, all + 96, 32);
+    memcpy(pub, all, 32);
+    for (j = 0; j < p->l; j++) { pk_dsa_small(key->s1[j], all + 32, j, p->eta); pk_dsa_ntt(key->s1[j]); }
+    for (i = 0; i < p->k; i++) {
+        for (j = 0; j < p->l; j++) pk_dsa_uniform(key->a[i][j], all, i, j);
+        for (n = 0; n < 256; n++) {
+            int64_t sum = 0;
+            for (j = 0; j < p->l; j++) sum += (int64_t)key->a[i][j][n] * key->s1[j][n];
+            t[n] = pk_dsa_mont(sum);
+        }
+        pk_dsa_back(t);
+        pk_dsa_small(key->s2[i], all + 32, p->l + i, p->eta);
+        for (n = 0; n < 256; n++) {
+            int32_t x = pk_dsa_whole(t[n] + key->s2[i][n]);
+            high[n] = (x + (1 << 12) - 1) >> 13;
+            key->t0[i][n] = x - high[n] * (1 << 13);
+        }
+        pk_pack(pub + 32 + 320 * i, high, 10);
+        pk_dsa_ntt(key->s2[i]);
+        pk_dsa_ntt(key->t0[i]);
+    }
+    pk_shake256(key->pub, 64, pub, pk_dsa_public_size(p), NULL, 0);
+    pk_wipe(all, sizeof all); pk_wipe(t, sizeof t);
+}
+/* what's signed, in the end: the message, what it's for & whose key it is */
+static void pk_dsa_message(uint8_t mu[64], const uint8_t pub[64], const void *context, size_t clen, const void *msg, size_t len) {
+    pk_shake k;
+    uint8_t head[2];
+    head[0] = 0; head[1] = (uint8_t)clen;
+    pk_shake_init(&k, PK_SHAKE256);
+    pk_shake_add(&k, pub, 64);
+    pk_shake_add(&k, head, 2);
+    pk_shake_add(&k, context, clen);
+    pk_shake_add(&k, msg, len);
+    pk_shake_end(&k);
+    pk_shake_get(&k, mu, 64);
+}
+static void pk_dsa_sign(const pk_dsa_set *p, uint8_t *sig, const uint8_t mu[64], const uint8_t noise[32], const pk_dsa_key *key) {
+    int32_t y[5][256], z[5][256], high[6][256], low[6][256], c[256], t[256];
+    uint8_t seed[64], b[640], w[6 * 192], *hints = sig + p->hash + p->l * 32 * p->bits;
+    int32_t wbits = p->gamma2 == (PK_DSA_Q - 1) / 32 ? 4 : 6;
+    unsigned turn = 0;
+    int i, j, n, count, fine;
+    pk_shake k;
+    pk_shake_init(&k, PK_SHAKE256);
+    pk_shake_add(&k, key->seed, 32);
+    pk_shake_add(&k, noise, 32);
+    pk_shake_add(&k, mu, 64);
+    pk_shake_end(&k);
+    pk_shake_get(&k, seed, 64);
+    /* again & again, until there's one that says nothing about the key (4 or 5 times, usually) */
+    do {
+        fine = 1;
+        count = 0;
+        for (j = 0; j < p->l; j++, turn++) {
+            uint8_t at[2];
+            at[0] = (uint8_t)turn; at[1] = (uint8_t)(turn >> 8);
+            pk_shake256(b, (size_t)(32 * p->bits), seed, 64, at, 2);
+            pk_unpack(y[j], b, p->bits);
+            for (n = 0; n < 256; n++) z[j][n] = y[j][n] = p->gamma1 - y[j][n];
+            pk_dsa_ntt(z[j]);
+        }
+        for (i = 0; i < p->k; i++) {
+            for (n = 0; n < 256; n++) {
+                int64_t sum = 0;
+                for (j = 0; j < p->l; j++) sum += (int64_t)key->a[i][j][n] * z[j][n];
+                t[n] = pk_dsa_mont(sum);
+            }
+            pk_dsa_back(t);
+            for (n = 0; n < 256; n++) high[i][n] = pk_dsa_split(p, pk_dsa_whole(t[n]), &low[i][n]);
+            pk_pack(w + 32 * wbits * i, high[i], wbits);
+        }
+        pk_shake256(sig, (size_t)p->hash, mu, 64, w, (size_t)(32 * wbits * p->k));
+        pk_dsa_ball(p, c, sig);
+        pk_dsa_ntt(c);
+        for (j = 0; j < p->l && fine; j++) {
+            pk_dsa_times(t, c, key->s1[j]);
+            for (n = 0; n < 256; n++) t[n] = pk_dsa_reduce(t[n] + y[j][n]);
+            fine = pk_dsa_within(t, p->gamma1 - p->beta);
+            for (n = 0; n < 256; n++) z[j][n] = p->gamma1 - t[n];
+        }
+        for (i = 0; i < p->k && fine; i++) {
+            pk_dsa_times(t, c, key->s2[i]);
+            for (n = 0; n < 256; n++) low[i][n] = pk_dsa_reduce(low[i][n] - t[n]);
+            fine = pk_dsa_within(low[i], p->gamma2 - p->beta);
+        }
+        if (fine) memset(hints, 0, (size_t)(p->omega + p->k));
+        for (i = 0; i < p->k && fine; i++) {
+            pk_dsa_times(t, c, key->t0[i]);
+            for (n = 0; n < 256; n++) t[n] = pk_dsa_reduce(t[n]);
+            fine = pk_dsa_within(t, p->gamma2);
+            for (n = 0; n < 256 && fine; n++) {
+                int32_t x = low[i][n] + t[n];
+                if (x > p->gamma2 || x < -p->gamma2 || (x == -p->gamma2 && high[i][n])) {
+                    if (count == p->omega) fine = 0;
+                    else hints[count++] = (uint8_t)n;
+                }
+            }
+            hints[p->omega + i] = (uint8_t)count;
+        }
+    } while (!fine);
+    for (j = 0; j < p->l; j++) pk_pack(sig + p->hash + 32 * p->bits * j, z[j], p->bits);
+    pk_wipe(&k, sizeof k); pk_wipe(seed, sizeof seed); pk_wipe(b, sizeof b); pk_wipe(w, sizeof w); pk_wipe(y, sizeof y);
+    pk_wipe(z, sizeof z); pk_wipe(high, sizeof high); pk_wipe(low, sizeof low); pk_wipe(t, sizeof t);
+}
+static int pk_dsa_verify(const pk_dsa_set *p, const uint8_t *sig, const uint8_t mu[64], const uint8_t *pub) {
+    const uint8_t *hints = sig + p->hash + p->l * 32 * p->bits;
+    int32_t z[5][256], c[256], t[256], a[256];
+    int64_t sum[256];
+    uint8_t w[6 * 192], hash[48];
+    int32_t wbits = p->gamma2 == (PK_DSA_Q - 1) / 32 ? 4 : 6, most = p->gamma2 == (PK_DSA_Q - 1) / 32 ? 15 : 43;
+    int i, j, n, at = 0;
+    /* (there's only one way to write them: in order, & zeros after them) */
+    for (i = 0; i < p->k; i++) {
+        int end = hints[p->omega + i];
+        if (end < at || end > p->omega) return 0;
+        for (n = at + 1; n < end; n++) if (hints[n] <= hints[n - 1]) return 0;
+        at = end;
+    }
+    for (; at < p->omega; at++) if (hints[at]) return 0;
+    for (j = 0; j < p->l; j++) {
+        pk_unpack(z[j], sig + p->hash + 32 * p->bits * j, p->bits);
+        for (n = 0; n < 256; n++) z[j][n] = p->gamma1 - z[j][n];
+        if (!pk_dsa_within(z[j], p->gamma1 - p->beta)) return 0;
+        pk_dsa_ntt(z[j]);
+    }
+    pk_dsa_ball(p, c, sig);
+    pk_dsa_ntt(c);
+    for (i = at = 0; i < p->k; i++) {
+        memset(sum, 0, sizeof sum);
+        for (j = 0; j < p->l; j++) {
+            pk_dsa_uniform(a, pub, i, j);
+            for (n = 0; n < 256; n++) sum[n] += (int64_t)a[n] * z[j][n];
+        }
+        pk_unpack(t, pub + 32 + 320 * i, 10);
+        for (n = 0; n < 256; n++) t[n] *= 1 << 13;
+        pk_dsa_ntt(t);
+        for (n = 0; n < 256; n++) t[n] = pk_dsa_mont(sum[n] - (int64_t)c[n] * t[n]);
+        pk_dsa_back(t);
+        for (n = 0; n < 256; n++) {
+            int32_t low, high = pk_dsa_split(p, pk_dsa_whole(t[n]), &low);
+            if (at < hints[p->omega + i] && hints[at] == n) {
+                at++;
+                if (low > 0) high = high == most ? 0 : high + 1;
+                else high = high ? high - 1 : most;
+            }
+            t[n] = high;
+        }
+        pk_pack(w + 32 * wbits * i, t, wbits);
+    }
+    pk_shake256(hash, (size_t)p->hash, mu, 64, w, (size_t)(32 * wbits * p->k));
+    return pk_equal(hash, sig, (size_t)p->hash);
+}
+PK_DEF void pk_mldsa_public(pk_mldsa v, uint8_t *pub, const uint8_t secret[32]) {
+    pk_dsa_key key;
+    pk_dsa_keys(&pk_dsa_sets[v], &key, pub, secret);
+    pk_wipe(&key, sizeof key);
+}
+PK_DEF int pk_mldsa_sign(pk_mldsa v, uint8_t *sig, const void *msg, size_t len, const void *context, size_t clen, const uint8_t secret[32]) {
+    pk_dsa_key key;
+    uint8_t pub[PK_MLDSA65_PUBLIC], mu[64], noise[32];
+    if (clen > 255) return 0;
+    pk_dsa_keys(&pk_dsa_sets[v], &key, pub, secret);
+    pk_dsa_message(mu, key.pub, context, clen, msg, len);
+    if (!pk_random(noise, 32)) memset(noise, 0, 32);        /* (it's fine without, too: then, always the same signature) */
+    pk_dsa_sign(&pk_dsa_sets[v], sig, mu, noise, &key);
+    pk_wipe(&key, sizeof key); pk_wipe(noise, sizeof noise);
+    return 1;
+}
+PK_DEF int pk_mldsa_verify(pk_mldsa v, const uint8_t *sig, const void *msg, size_t len, const void *context, size_t clen, const uint8_t *pub) {
+    uint8_t mu[64], hash[64];
+    if (clen > 255) return 0;
+    pk_shake256(hash, 64, pub, pk_dsa_public_size(&pk_dsa_sets[v]), NULL, 0);
+    pk_dsa_message(mu, hash, context, clen, msg, len);
+    return pk_dsa_verify(&pk_dsa_sets[v], sig, mu, pub);
+}
+
+/* ---- ML-DSA & Ed25519 (RFC 10073) ---- */
+
+enum { PK_LABEL = 30 };
+static const char *const pk_hybrid_labels[] = {"COMPSIG-MLDSA44-Ed25519-SHA512", "COMPSIG-MLDSA65-Ed25519-SHA512"};
+/* what both of them sign (out: 32 + 30 + 1 + 255 + 64 bytes, at most) */
+static size_t pk_hybrid_message(pk_mldsa v, uint8_t *out, const void *msg, size_t len, const void *context, size_t clen) {
+    size_t n = 32 + PK_LABEL;
+    memcpy(out, "CompositeAlgorithmSignatures2025", 32);
+    memcpy(out + 32, pk_hybrid_labels[v], PK_LABEL);
+    out[n++] = (uint8_t)clen;
+    if (clen) memcpy(out + n, context, clen);
+    pk_hash(PK_SHA512, msg, len, out + n + clen);
+    return n + clen + 64;
+}
+PK_DEF void pk_hybrid_public(pk_mldsa v, uint8_t *pub, const uint8_t secret[64]) {
+    pk_mldsa_public(v, pub, secret);
+    pk_ed25519_public(pub + pk_dsa_public_size(&pk_dsa_sets[v]), secret + 32);
+}
+PK_DEF int pk_hybrid_sign(pk_mldsa v, uint8_t *sig, const void *msg, size_t len, const void *context, size_t clen, const uint8_t secret[64]) {
+    uint8_t all[32 + PK_LABEL + 1 + 255 + 64], pub[32];
+    size_t n;
+    if (clen > 255) return 0;
+    n = pk_hybrid_message(v, all, msg, len, context, clen);
+    pk_mldsa_sign(v, sig, all, n, pk_hybrid_labels[v], PK_LABEL, secret);
+    pk_ed25519_public(pub, secret + 32);
+    pk_ed25519_sign(sig + pk_dsa_signature_size(&pk_dsa_sets[v]), all, n, secret + 32, pub);
+    return 1;
+}
+PK_DEF int pk_hybrid_verify(pk_mldsa v, const uint8_t *sig, const void *msg, size_t len, const void *context, size_t clen, const uint8_t *pub) {
+    uint8_t all[32 + PK_LABEL + 1 + 255 + 64];
+    size_t n;
+    if (clen > 255) return 0;
+    n = pk_hybrid_message(v, all, msg, len, context, clen);
+    return pk_ed25519_verify(sig + pk_dsa_signature_size(&pk_dsa_sets[v]), all, n, pub + pk_dsa_public_size(&pk_dsa_sets[v]))
+        && pk_mldsa_verify(v, sig, all, n, pk_hybrid_labels[v], PK_LABEL, pub);
 }
 
 #endif /* PK_IMPLEMENTATION */

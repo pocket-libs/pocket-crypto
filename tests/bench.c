@@ -16,7 +16,7 @@ static double now(void) { return (double)clock() / CLOCKS_PER_SEC; }
 int main(void) {
     enum { N = 1 << 20 };
     uint8_t *text = (uint8_t *)malloc(N + 64), *out = (uint8_t *)malloc(N + 64), key[32], nonce[24] = {0}, tag[16], h[64], pub[32], sig[64];
-    double t;
+    double t;       /* seconds */
     static volatile uint32_t sum;
     int i;
     pk_random(text, N);
@@ -96,6 +96,60 @@ int main(void) {
         TIME(t2, (EVP_DigestVerifyInit(m, NULL, NULL, NULL, e), EVP_DigestVerify(m, sig, 64, text, 100)));
 #endif
         LINE("Ed25519: verifying");
+        {
+            static uint8_t pq[PK_HYBRID65_PUBLIC], box[PK_XWING_BOX], signature[PK_HYBRID65_SIGNATURE], secret[64];
+            int v;
+            pk_random(secret, 64);
+#ifdef WITH_OPENSSL
+            t2 = 0;
+#define THEIRS(name, how, ...) do { EVP_PKEY_CTX *n_ = EVP_PKEY_CTX_new_from_name(NULL, name, NULL); EVP_PKEY *k = NULL; OSSL_PARAM p_[2]; \
+    p_[0] = OSSL_PARAM_construct_octet_string("seed", secret, how); p_[1] = OSSL_PARAM_construct_end(); \
+    if (n_ && EVP_PKEY_fromdata_init(n_) > 0 && EVP_PKEY_fromdata(n_, &k, EVP_PKEY_KEYPAIR, p_) > 0) { __VA_ARGS__; } \
+    EVP_PKEY_free(k); EVP_PKEY_CTX_free(n_); } while (0)
+#else
+#define THEIRS(name, how, ...) do { } while (0)
+#endif
+            TIME(t, pk_mlkem_public(pq, secret));
+            THEIRS("ML-KEM-768", 64, TIME(t2, { EVP_PKEY *q = NULL; EVP_PKEY_fromdata(n_, &q, EVP_PKEY_KEYPAIR, p_); EVP_PKEY_free(q); }));
+            LINE("ML-KEM-768: a public key");
+            TIME(t, pk_mlkem_encapsulate(box, h, pq));
+            THEIRS("ML-KEM-768", 64, { size_t a = PK_MLKEM_BOX, b = 32; EVP_PKEY_CTX *c_ = EVP_PKEY_CTX_new_from_pkey(NULL, k, NULL); EVP_PKEY_encapsulate_init(c_, NULL); TIME(t2, EVP_PKEY_encapsulate(c_, out, &a, h, &b)); EVP_PKEY_CTX_free(c_); });
+            LINE("...encapsulating");
+            TIME(t, pk_mlkem_decapsulate(h, box, secret));
+            THEIRS("ML-KEM-768", 64, { size_t b = 32; EVP_PKEY_CTX *c_ = EVP_PKEY_CTX_new_from_pkey(NULL, k, NULL); EVP_PKEY_decapsulate_init(c_, NULL); TIME(t2, EVP_PKEY_decapsulate(c_, h, &b, box, PK_MLKEM_BOX)); EVP_PKEY_CTX_free(c_); });
+            LINE("...decapsulating");
+            for (v = 0; v < 2; v++) {
+                /* (how many turns it takes to sign depends on the message: 200 of them) */
+                int i_;
+                size_t siglen = v ? PK_MLDSA65_SIGNATURE : PK_MLDSA44_SIGNATURE;
+                TIME(t, for (i_ = 0; i_ < 200; i_++) pk_mldsa_sign((pk_mldsa)v, signature, text + i_, 100, NULL, 0, secret));
+                t /= 200;
+                THEIRS(v ? "ML-DSA-65" : "ML-DSA-44", 32, { size_t a; int fine = 1; TIME(t2, for (i_ = 0; i_ < 200; i_++) {
+                    EVP_MD_CTX *d = EVP_MD_CTX_new(); a = siglen; fine &= EVP_DigestSignInit_ex(d, NULL, NULL, NULL, NULL, k, NULL) > 0 && EVP_DigestSign(d, out, &a, text + i_, 100) > 0; EVP_MD_CTX_free(d); });
+                    t2 = fine ? t2 / 200 : 0; });
+                LINE(v ? "ML-DSA-65: signing" : "ML-DSA-44: signing");
+                pk_mldsa_public((pk_mldsa)v, pq, secret);
+                pk_mldsa_sign((pk_mldsa)v, signature, text, 100, NULL, 0, secret);
+                TIME(t, pk_mldsa_verify((pk_mldsa)v, signature, text, 100, NULL, 0, pq));
+                THEIRS(v ? "ML-DSA-65" : "ML-DSA-44", 32, { int fine = 1; TIME(t2, {
+                    EVP_MD_CTX *d = EVP_MD_CTX_new(); fine &= EVP_DigestVerifyInit_ex(d, NULL, NULL, NULL, NULL, k, NULL) > 0 && EVP_DigestVerify(d, signature, siglen, text, 100) == 1; EVP_MD_CTX_free(d); });
+                    if (!fine) t2 = 0; });
+                LINE("...verifying");
+                (void)siglen;
+            }
+            pk_xwing_public(pq, secret);
+            printf("\n");
+            TIME(t, pk_seal_for(pq, text, 1000, out));
+            printf("%-24s %12.1f\n", "sealing for (1000 bytes)", t * 1e6);
+            TIME(t, pk_open_with(secret, out, 1000 + PK_SEAL_FOR_EXTRA, text + 2000));
+            printf("%-24s %12.1f\n", "...opening", t * 1e6);
+            for (v = 0; v < 2; v++) {
+                pk_hybrid_sign((pk_mldsa)v, signature, text, 100, NULL, 0, secret);
+                pk_hybrid_public((pk_mldsa)v, pq, secret);
+                TIME(t, pk_hybrid_verify((pk_mldsa)v, signature, text, 100, NULL, 0, pq));
+                printf("%-24s %12.1f\n", v ? "hybrid 65: verifying" : "hybrid 44: verifying", t * 1e6);
+            }
+        }
 #ifdef WITH_OPENSSL
         printf("\n");
         TIME(t2, PKCS5_PBKDF2_HMAC("password", 8, nonce, 16, 100000, EVP_sha256(), 32, h));

@@ -7,7 +7,7 @@ BUILD    = build
 # (only to compare with it)
 OPENSSL ?= -I/usr/local/include -L/usr/local/lib -lcrypto
 
-DEPS     = pocketcrypto.h tests/shim.h | $(BUILD)
+DEPS     = pocketcrypto.h tests/shim.h tests/vectors.h | $(BUILD)
 # plain C; with no 128-bit integers, either; & the instructions this CPU may not have, played by plain C
 PLAIN    = -DPK_PORTABLE
 NARROW   = -DPK_PORTABLE -DPK_NO_INT128
@@ -58,7 +58,7 @@ shim: $(BUILD)/api-sha-ni $(BUILD)/api-arm
 	$(BUILD)/api-sha-ni
 	$(BUILD)/api-arm
 
-# against OpenSSL 3.2 or later (it has to be installed): random everything
+# against OpenSSL 3.2 or later - 3.5, for ML-KEM & ML-DSA (it has to be installed): random everything
 compare: $(BUILD)/compare $(BUILD)/compare-plain $(BUILD)/compare-narrow
 	$(BUILD)/compare $(ROUNDS) 1
 	$(BUILD)/compare-plain $(ROUNDS) 2

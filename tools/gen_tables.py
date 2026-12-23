@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The constants in pocketcrypto.h, computed: MD5's, SHA-2's, SHA-3's, CRC-32's & multiples of
-Ed25519's base point.
+"""The constants in pocketcrypto.h, computed: MD5's, SHA-2's, SHA-3's, CRC-32's, multiples of
+Ed25519's base point & ML-KEM's and ML-DSA's roots of unity.
 
     python3 tools/gen_tables.py
 """
@@ -120,6 +120,13 @@ for k in range(8):
     out += '    ' + entry(r) + ',\n'
     r = add(r, twice)
 out += '};\n'
+
+# ML-KEM & ML-DSA: the powers of a root of unity, in bit-reversed order (times 2^16 or 2^32, between -q/2 & q/2)
+def zetas(q, root, bits, r):
+    all = [pow(root, int(format(i, '0%db' % bits)[::-1], 2), q) * r % q for i in range(1 << bits)]
+    return [str(x - q if x > q // 2 else x) for x in all]
+out += table('int16_t', 'pk_kem_zetas[128]', zetas(3329, 17, 7, 2 ** 16), 16)
+out += table('int32_t', 'pk_dsa_zetas[256]', zetas(8380417, 1753, 8, 2 ** 32), 12)
 
 text = open(HEADER, encoding='utf-8').read()
 start = text.index('/* >>> generated')

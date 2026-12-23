@@ -17,7 +17,7 @@
 static uint32_t state = 1;
 static uint32_t R(uint32_t n) { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state % n; }
 static void fill(uint8_t *p, size_t n) { while (n--) *p++ = (uint8_t)(R(6) ? R(256) : R(2) ? 255 : 0); }
-static long checks, bad;
+static long checks, bad, newer;
 static void same(const char *what, const void *a, const void *b, size_t n, size_t len) {
     checks++;
     if (n && memcmp(a, b, n)) { if (bad++ < 40) printf("DIFFERENT: %s, of %zu bytes\n", what, len); }
@@ -175,6 +175,85 @@ int main(int argc, char **argv) {
             }
             EVP_PKEY_free(mine);
         }
+        /* ML-KEM & ML-DSA (OpenSSL: only since 3.5) */
+        for (i = 0; i < 3 && rounds % 4 == 0; i++) {
+            static const char *names[] = {"ML-KEM-768", "ML-DSA-44", "ML-DSA-65"};
+            const pk_mldsa v = i == 2 ? PK_MLDSA65 : PK_MLDSA44;
+            const size_t publen = i == 0 ? PK_MLKEM_PUBLIC : i == 1 ? PK_MLDSA44_PUBLIC : PK_MLDSA65_PUBLIC;
+            const size_t siglen = i == 1 ? PK_MLDSA44_SIGNATURE : PK_MLDSA65_SIGNATURE;
+            EVP_PKEY_CTX *x = EVP_PKEY_CTX_new_from_name(NULL, names[i], NULL), *y;
+            EVP_PKEY *theirs = NULL, *mine = NULL;
+            OSSL_PARAM p[3];
+            p[0] = OSSL_PARAM_construct_octet_string("seed", key, i ? 32 : 64);
+            p[1] = p[2] = OSSL_PARAM_construct_end();
+            if (!x || EVP_PKEY_fromdata_init(x) <= 0 || EVP_PKEY_fromdata(x, &theirs, EVP_PKEY_KEYPAIR, p) <= 0) { EVP_PKEY_CTX_free(x); continue; }
+            z = 0;
+            EVP_PKEY_get_octet_string_param(theirs, "pub", b, sizeof b, &z);
+            if (i) pk_mldsa_public(v, a, key); else pk_mlkem_public(a, key);
+            same(names[i], a, b, publen, z);
+            p[0] = OSSL_PARAM_construct_octet_string("pub", a, publen);
+            EVP_PKEY_fromdata_init(x);
+            EVP_PKEY_fromdata(x, &mine, EVP_PKEY_PUBLIC_KEY, p);
+            if (!i) {
+                /* they send one to us; we send one to them; & one that's not what was sent */
+                size_t boxlen = PK_MLKEM_BOX;
+                int turn;
+                y = EVP_PKEY_CTX_new_from_pkey(NULL, mine, NULL);
+                z = 32;
+                ok = EVP_PKEY_encapsulate_init(y, NULL) > 0 && EVP_PKEY_encapsulate(y, c, &boxlen, h2, &z) > 0;
+                if (!ok) { bad++; printf("ML-KEM: they won't\n"); }
+                pk_mlkem_decapsulate(h, c, key);
+                same("ML-KEM: from them", h, h2, 32, 32);
+                EVP_PKEY_CTX_free(y);
+                for (turn = 0; turn < 3; turn++) {
+                    if (!turn) { if (!pk_mlkem_encapsulate(c, h, a)) { bad++; printf("ML-KEM: we won't\n"); } }
+                    else if (turn == 1) c[R(PK_MLKEM_BOX)] ^= (uint8_t)(1 << R(8));
+                    else fill(c, PK_MLKEM_BOX);
+                    if (turn) pk_mlkem_decapsulate(h, c, key);
+                    y = EVP_PKEY_CTX_new_from_pkey(NULL, theirs, NULL);
+                    z = 32;
+                    EVP_PKEY_decapsulate_init(y, NULL);
+                    EVP_PKEY_decapsulate(y, h2, &z, c, PK_MLKEM_BOX);
+                    same("ML-KEM: from us", h, h2, 32, (size_t)turn);
+                    EVP_PKEY_CTX_free(y);
+                }
+            } else {
+                /* the same signature, when it's without random bytes; & theirs, ours, or a wrong one: verified the same */
+                const pk_dsa_set *set = &pk_dsa_sets[v];
+                static pk_dsa_key whole;
+                static uint8_t unused[PK_MLDSA65_PUBLIC];
+                size_t clen = R(3) ? R(256) : 0;
+                EVP_MD_CTX *m = EVP_MD_CTX_new();
+                uint8_t mu[64], none[32] = {0};
+                int det = 1, turn;
+                y = NULL;
+                p[0] = OSSL_PARAM_construct_octet_string("context-string", nonce, clen < 200 ? clen : (clen = 200));
+                p[1] = OSSL_PARAM_construct_int("deterministic", &det);
+                z = siglen;
+                ok = EVP_DigestSignInit_ex(m, &y, NULL, NULL, NULL, theirs, p) > 0 && EVP_DigestSign(m, b, &z, text, len) > 0;
+                if (!ok) { bad++; printf("ML-DSA: they won't\n"); }
+                EVP_MD_CTX_free(m);
+                pk_dsa_keys(set, &whole, unused, key);
+                pk_dsa_message(mu, whole.pub, nonce, clen, text, len);
+                pk_dsa_sign(set, c, mu, none, &whole);
+                same("ML-DSA: the same signature", c, b, siglen, len);
+                for (turn = 0; turn < 4; turn++) {
+                    if (turn == 1) pk_mldsa_sign(v, c, text, len, nonce, clen, key);
+                    if (turn == 2) c[R((uint32_t)siglen)] ^= (uint8_t)(1 << R(8));
+                    if (turn == 3) { pk_mldsa_sign(v, c, text, len, nonce, clen, key); c[siglen - 1 - R(90)] ^= (uint8_t)(1 << R(8)); }
+                    m = EVP_MD_CTX_new();
+                    p[1] = OSSL_PARAM_construct_end();
+                    ok = EVP_DigestVerifyInit_ex(m, &y, NULL, NULL, NULL, mine, p) > 0 && EVP_DigestVerify(m, c, siglen, text, len) == 1;
+                    checks++;
+                    if (ok != pk_mldsa_verify(v, c, text, len, nonce, clen, a) || ok != (turn < 2)) { bad++; printf("ML-DSA: verified? they say %d (%d)\n", ok, turn); }
+                    EVP_MD_CTX_free(m);
+                }
+            }
+            newer++;
+            EVP_PKEY_free(theirs);
+            EVP_PKEY_free(mine);
+            EVP_PKEY_CTX_free(x);
+        }
         /* text */
         pk_base64(text, len, (char *)a, 0);
         EVP_EncodeBlock(b, text, (int)len);
@@ -186,7 +265,7 @@ int main(int argc, char **argv) {
         if (pk_unhex((char *)a, 2 * n, c) != (ptrdiff_t)n) { bad++; printf("hex: back\n"); }
         same("hex, back", c, text, n, n);
     }
-    printf("%ld checks, %ld different\n", checks, bad);
+    printf("%ld checks, %ld different%s\n", checks, bad, newer ? "" : " (this OpenSSL has no ML-KEM or ML-DSA: not compared)");
     for (i = 0; i < 13; i++) EVP_MD_free((EVP_MD *)md[i]);
     return bad != 0;
 }

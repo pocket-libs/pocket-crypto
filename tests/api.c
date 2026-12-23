@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "vectors.h"
 
 static int checks, bad;
 #define CHECK(x) do { checks++; if (!(x)) { bad++; printf("line %d: %s\n", __LINE__, #x); } } while (0)
@@ -31,6 +32,113 @@ static void hashed(pk_algorithm a, const char *text, const char *want, int line)
     is(h, pk_hash_size(a), want, line);
 }
 #define HASHED(a, text, want) hashed(a, text, want, __LINE__)
+
+static uint8_t *base64(const char *s, size_t *n) {      /* (exactly as long: one byte too many, & we'd know) */
+    uint8_t *to = (uint8_t *)malloc(strlen(s)), *all;
+    ptrdiff_t len = pk_unbase64(s, strlen(s), to);
+    if (len < 0) { printf("not base64: %.20s...\n", s); len = 0; }
+    all = (uint8_t *)malloc((size_t)len + 1 - !!len);
+    memcpy(all, to, (size_t)len);
+    free(to);
+    if (n) *n = (size_t)len;
+    return all;
+}
+static void sum_is(const uint8_t *got, size_t n, const char *want, int line) {
+    uint8_t h[32];
+    pk_hash(PK_SHA3_256, got, n, h);
+    is(h, 32, want, line);
+}
+#define SUM_IS(got, n, want) sum_is(got, n, want, __LINE__)
+
+static void post_quantum(void) {
+    static uint8_t pub[PK_HYBRID65_PUBLIC], sig[PK_HYBRID65_SIGNATURE], box[PK_XWING_BOX], out[3000], back[3000];
+    uint8_t secret[64], shared[32], other[32];
+    size_t i, k, n;
+
+    /* X-Wing's own examples; NIST's */
+    for (i = 0; i < sizeof xwing / sizeof *xwing; i++) {
+        memcpy(secret, hex(xwing[i].secret), 32);
+        pk_xwing_public(pub, secret);
+        SUM_IS(pub, PK_XWING_PUBLIC, xwing[i].pub);
+        CHECK(pk_xwing_encapsulate_with(box, shared, pub, hex(xwing[i].seed)));
+        SUM_IS(box, PK_XWING_BOX, xwing[i].box);
+        IS(shared, 32, xwing[i].shared);
+        pk_xwing_decapsulate(other, box, secret);
+        IS(other, 32, xwing[i].shared);
+    }
+    for (i = 0; i < sizeof nist / sizeof *nist; i++) {
+        const uint8_t *s = hex(nist[i].secret);
+        if (!nist[i].kind) { pk_mlkem_public(pub, s); SUM_IS(pub, PK_MLKEM_PUBLIC, nist[i].pub); }
+        else { pk_mldsa_public((pk_mldsa)(nist[i].kind - 1), pub, s); SUM_IS(pub, nist[i].kind == 1 ? PK_MLDSA44_PUBLIC : PK_MLDSA65_PUBLIC, nist[i].pub); }
+    }
+
+    /* what isn't a public key (a number that's too large), or isn't what was sent */
+    pk_random(secret, 64);
+    pk_mlkem_public(pub, secret);
+    CHECK(pk_mlkem_encapsulate(box, shared, pub));
+    pk_mlkem_decapsulate(other, box, secret);
+    CHECK(!memcmp(shared, other, 32));
+    for (i = 0; i < PK_MLKEM_BOX; i += 41) {
+        box[i] ^= 1;
+        pk_mlkem_decapsulate(other, box, secret);
+        CHECK(memcmp(shared, other, 32));
+        box[i] ^= 1;
+    }
+    memset(pub + 384, 255, 2);
+    CHECK(!pk_mlkem_encapsulate(box, shared, pub) && !pk_xwing_encapsulate(box, shared, pub));
+    pub[384] = 0x01; pub[385] = (uint8_t)((pub[385] & 0xf0) | 0x0d);                    /* (q itself: 0xd01) */
+    CHECK(!pk_mlkem_encapsulate(box, shared, pub) && !pk_seal_for(pub, "x", 1, out));
+    pub[384] = 0x00;                                                                    /* (q - 1) */
+    CHECK(pk_mlkem_encapsulate(box, shared, pub));
+
+    /* sealed for somebody */
+    pk_xwing_public(pub, secret);
+    for (n = 0; n < 1000; n += 1 + n) {
+        for (i = 0; i < n; i++) back[i] = (uint8_t)(i * 7);
+        CHECK(pk_seal_for(pub, back, n, out) == n + PK_SEAL_FOR_EXTRA);
+        memset(back, 0, n);
+        CHECK(pk_open_with(secret, out, n + PK_SEAL_FOR_EXTRA, back) == (ptrdiff_t)n);
+        for (i = 0; i < n; i++) if (back[i] != (uint8_t)(i * 7)) { CHECK(!"the same"); break; }
+        CHECK(pk_open_with(secret + 32, out, n + PK_SEAL_FOR_EXTRA, back) == -1);
+        CHECK(pk_open_with(secret, out, n + PK_SEAL_FOR_EXTRA - 1, back) == -1);
+        for (i = 0; i < n + PK_SEAL_FOR_EXTRA; i += 97) { out[i] ^= 4; CHECK(pk_open_with(secret, out, n + PK_SEAL_FOR_EXTRA, back) == -1); out[i] ^= 4; }
+    }
+    CHECK(pk_open_with(secret, out, PK_SEAL_FOR_EXTRA - 1, back) == -1 && pk_open_with(secret, out, 0, back) == -1);
+    memcpy(out, "in place", 8);
+    CHECK(pk_seal_for(pub, out, 8, out) == 8 + PK_SEAL_FOR_EXTRA && pk_open_with(secret, out, 8 + PK_SEAL_FOR_EXTRA, out) == 8 && !memcmp(out, "in place", 8));
+
+    memcpy(out, "in place", 8);
+    CHECK(pk_seal(secret, out, 8, out) == 8 + PK_SEAL_EXTRA && pk_open(secret, out, 8 + PK_SEAL_EXTRA, out) == 8 && !memcmp(out, "in place", 8));
+
+    /* RFC 10073's examples: ML-DSA, then with Ed25519 */
+    for (i = 0; i < sizeof composite / sizeof *composite; i++) {
+        const pk_mldsa v = composite[i].v;
+        int (*const sign)(pk_mldsa, uint8_t *, const void *, size_t, const void *, size_t, const uint8_t *) = composite[i].hybrid ? pk_hybrid_sign : pk_mldsa_sign;
+        int (*const verify)(pk_mldsa, const uint8_t *, const void *, size_t, const void *, size_t, const uint8_t *) = composite[i].hybrid ? pk_hybrid_verify : pk_mldsa_verify;
+        const size_t len = strlen(signed_text), clen = strlen(signed_context);
+        size_t publen, siglen;
+        uint8_t *theirs = base64(composite[i].pub, &publen), *one = base64(composite[i].sig, &siglen), *two = base64(composite[i].with_context, NULL);
+        memcpy(secret, hex(composite[i].secret), composite[i].hybrid ? 64 : 32);
+        (composite[i].hybrid ? pk_hybrid_public : pk_mldsa_public)(v, pub, secret);
+        CHECK(!memcmp(pub, theirs, publen));
+        CHECK(verify(v, one, signed_text, len, NULL, 0, theirs) && verify(v, two, signed_text, len, signed_context, clen, theirs));
+        CHECK(!verify(v, one, signed_text, len, signed_context, clen, theirs) && !verify(v, two, signed_text, len, NULL, 0, theirs));
+        CHECK(!verify(v, one, signed_text, len - 1, NULL, 0, theirs));
+        for (k = 0; k < siglen; k += k + 90 < siglen ? 23 : 1) {        /* (its end: the hints, every byte of them - & Ed25519's) */
+            one[k] ^= (uint8_t)(1 << k % 8);
+            if (verify(v, one, signed_text, len, NULL, 0, theirs)) CHECK(!"another signature");
+            one[k] ^= (uint8_t)(1 << k % 8);
+        }
+        for (k = 0; k < publen; k += 101) { theirs[k] ^= 1; CHECK(!verify(v, one, signed_text, len, NULL, 0, theirs)); theirs[k] ^= 1; }
+        for (k = 0; k < 12; k++) {
+            CHECK(sign(v, sig, signed_text, len - k, signed_context, k, secret) && verify(v, sig, signed_text, len - k, signed_context, k, theirs));
+            CHECK(!verify(v, sig, signed_text, len - k, signed_context, k + 1, theirs));
+        }
+        CHECK(memcmp(sig, one, siglen));
+        CHECK(!sign(v, sig, signed_text, len, out, 256, secret) && sign(v, sig, signed_text, len, out, 255, secret) && verify(v, sig, signed_text, len, out, 255, theirs));
+        free(theirs); free(one); free(two);
+    }
+}
 
 int main(void) {
     static uint8_t a[2048], b[2048], c[2048];
@@ -187,6 +295,8 @@ int main(void) {
         for (i = 0; i < 32; i++) { carry += sig[32 + i] + L[i]; sig[32 + i] = (uint8_t)carry; carry >>= 8; }
         CHECK(!pk_ed25519_verify(sig, "\x72", 1, pub));
     }
+
+    post_quantum();
 
     /* the rest */
     CHECK(pk_random(a, 32) && pk_random(b, 32) && memcmp(a, b, 32));
