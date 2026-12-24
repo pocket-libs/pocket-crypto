@@ -110,6 +110,29 @@ static void post_quantum(void) {
 
     memcpy(out, "in place", 8);
     CHECK(pk_seal(secret, out, 8, out) == 8 + PK_SEAL_EXTRA && pk_open(secret, out, 8 + PK_SEAL_EXTRA, out) == 8 && !memcmp(out, "in place", 8));
+    /* (...of every length: many blocks at once, too) */
+    {
+        static uint8_t same[1500 + PK_SEAL_FOR_EXTRA];
+        size_t len, k, wrong = 0;
+        for (len = 0; len <= 1500; len += len < 1100 ? 1 : 57) {
+            size_t n;
+            for (k = 0; k < len; k++) same[k] = (uint8_t)(k * 7 + len);
+            n = pk_seal(secret, same, len, same);
+            if (n != len + PK_SEAL_EXTRA || pk_open(secret, same, n, same) != (ptrdiff_t)len) wrong++;
+            for (k = 0; k < len; k++) if (same[k] != (uint8_t)(k * 7 + len)) { wrong++; break; }
+            if (len % 100) continue;
+            n = pk_seal_for(pub, same, len, same);
+            if (n != len + PK_SEAL_FOR_EXTRA || pk_open_with(secret, same, n, same) != (ptrdiff_t)len) wrong++;
+            for (k = 0; k < len; k++) if (same[k] != (uint8_t)(k * 7 + len)) { wrong++; break; }
+        }
+        CHECK(!wrong);
+        /* (& if somebody changed it: nothing) */
+        pk_seal(secret, same, 1000, same);
+        same[900] ^= 1;
+        CHECK(pk_open(secret, same, 1000 + PK_SEAL_EXTRA, same) == -1);
+        for (k = wrong = 0; k < 1000; k++) wrong += same[k] != 0;
+        CHECK(!wrong);
+    }
 
     /* RFC 10073's examples: ML-DSA, then with Ed25519 */
     for (i = 0; i < sizeof composite / sizeof *composite; i++) {

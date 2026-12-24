@@ -62,7 +62,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PK_VERSION "0.2.0"
+#define PK_VERSION "0.1.0"
 
 #ifdef PK_STATIC
 #  define PK_API static
@@ -167,7 +167,8 @@ PK_API int pk_decrypt(pk_cipher c, const void *key, size_t klen, const void *non
 PK_API void pk_x25519_public(uint8_t pub[32], const uint8_t secret[32]);
 PK_API int pk_x25519(uint8_t shared[32], const uint8_t secret[32], const uint8_t pub[32]);
 
-/* Ed25519: signatures */
+/* Ed25519: signatures. (pub, when signing: that very secret's - never one from anybody else, or the signature
+ * could give the secret away) */
 PK_API void pk_ed25519_public(uint8_t pub[32], const uint8_t secret[32]);
 PK_API void pk_ed25519_sign(uint8_t sig[64], const void *msg, size_t len, const uint8_t secret[32], const uint8_t pub[32]);
 PK_API int pk_ed25519_verify(const uint8_t sig[64], const void *msg, size_t len, const uint8_t pub[32]);
@@ -2180,9 +2181,14 @@ PK_DEF size_t pk_seal(const uint8_t key[32], const void *in, size_t len, uint8_t
 }
 PK_DEF ptrdiff_t pk_open(const uint8_t key[32], const void *in, size_t len, uint8_t *out) {
     const uint8_t *p = (const uint8_t *)in;
+    uint8_t nonce[24], tag[PK_TAG];
     if (len < PK_SEAL_EXTRA) return -1;
     len -= PK_SEAL_EXTRA;
-    return pk_decrypt(PK_XCHACHA20_POLY1305, key, 32, p, 24, NULL, 0, p + 24, len, p + 24 + len, out) ? (ptrdiff_t)len : -1;
+    /* (it may be the same place, 24 bytes later: moved first - many blocks at once would step on what's not read yet) */
+    memcpy(nonce, p, 24);
+    memcpy(tag, p + 24 + len, PK_TAG);
+    if (len) memmove(out, p + 24, len);
+    return pk_decrypt(PK_XCHACHA20_POLY1305, key, 32, nonce, 24, NULL, 0, out, len, tag, out) ? (ptrdiff_t)len : -1;
 }
 
 /* ---- numbers modulo 2^255 - 19: 5 of 51 bits ---- */
